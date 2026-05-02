@@ -1,2 +1,4 @@
 numpy>=1.26
 pytest>=8.0
+# Optional, usually faster for large integer primality checks:
+# gmpy2>=2.2

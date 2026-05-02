@@ -103,3 +103,31 @@ pytest
 
 Experimentell. Die Implementierung ist geeignet für Performance- und
 Machbarkeitsuntersuchungen, aber nicht für mathematische Beweisführung.
+
+## Benchmark-Optimierung
+
+Der technische Kernnutzen dieses Projekts liegt in der Reduktion der Durchlaufzeit
+bei der Suche einzelner Goldbach-Partitionen.
+
+Dafür gibt es ein separates Benchmark-Modul:
+
+```bash
+python benchmarks/benchmark_optimization.py
+```
+
+Es vergleicht mehrere Strategien:
+
+- Miller-Rabin ohne Vorfilter,
+- gefilterter Miller-Rabin mit unterschiedlich großen Filterlisten,
+- aktueller Hybrid-Solver,
+- optional `gmpy2` als schnelleres Primality-Backend.
+
+Gemessen werden:
+
+- Laufzeit in Millisekunden,
+- geprüfte Kandidaten,
+- Anzahl teurer Primzahltests,
+- gefundener `p`-Wert,
+- Certainty-Klasse des Ergebnisses.
+
+Die Ergebnisse werden als CSV unter `benchmark_results/` abgelegt.
