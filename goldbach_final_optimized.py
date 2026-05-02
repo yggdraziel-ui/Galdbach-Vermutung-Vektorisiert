@@ -1,231 +1,383 @@
-import time
+"""
+Experimental Goldbach partition solver.
+
+This module finds a Goldbach partition for a single even integer n > 2.
+
+Important scope limitation:
+- This is not a proof of the Goldbach conjecture.
+- This is not an exhaustive verification up to a bound.
+- For numbers above the deterministic Miller-Rabin range used here, q is a
+  probable prime, not a proven prime.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
 import math
+import time
+
 import numpy as np
 
-# =============================================================================
-# GOLDBACH VERMUTUNG - FINAL OPTIMIZED IMPLEMENTATION
-# =============================================================================
-# Dokumentation der Strategie:
-# Basierend auf Benchmarks (Linear vs. Vektorisierung) wurde folgende Heuristik ermittelt:
-#
-# 1. Bereich n < 100.000.000 (10^8):
-#    -> "Python Linear Strategy"
-#    Eine einfache Python-Schleife ist hier am schnellsten. Der Overhead von NumPy 
-#    (Speicherzuweisung, Array-Erstellung) lohnt sich noch nicht.
-#
-# 2. Bereich n >= 100.000.000 (10^8):
-#    -> "NumPy Vectorized Strategy"
-#    Hier dominiert die Vektorisierung. Wir berechnen q = n - p für Tausende p gleichzeitig.
-#    Der entscheidende Vorteil: Wir nutzen NumPy-Broadcasting, um q modulo kleiner Primzahlen
-#    (3, 5, 7, ... 31) zu prüfen. Das filtert ~80-90% der Kandidaten extrem schnell aus,
-#    bevor der teure skalare Primzahltest für q durchgeführt werden muss.
-#
-# Speedup bei 10^13: ca. 1.7x
-# =============================================================================
+
+PrimeCertainty = Literal["proven_prime", "probable_prime", "unknown"]
+SolverMethod = Literal[
+    "python_smart_check",
+    "numpy_vectorized_fallback",
+    "python_huge_int_fallback",
+    "not_found",
+]
+
+
+@dataclass(frozen=True)
+class GoldbachResult:
+    """Structured result for a single Goldbach-partition search."""
+
+    n: int
+    p: int | None
+    q: int | None
+    elapsed_ms: float
+    method: SolverMethod
+    q_certainty: PrimeCertainty
+    searched_p_limit: int
+    checked_candidates: int
+
+    @property
+    def found(self) -> bool:
+        return self.p is not None and self.q is not None
+
+    def as_tuple(self) -> tuple[int | None, int | None, float, str]:
+        """Compatibility helper for the original tuple-style API."""
+        return self.p, self.q, self.elapsed_ms, self.method
+
 
 class GoldbachSolver:
-    def __init__(self, small_primes_limit=2_000_000):
-        print(f"[Init] Berechne Sieb bis {small_primes_limit}...")
-        self.small_primes = self._sieve_numpy(small_primes_limit)
-        print(f"[Init] {len(self.small_primes)} Primzahlen vorbereitet.")
-        
-        # Filter für die Vektorisierung (Wichtige kleine Faktoren)
-        self.mod_filters = np.array([3, 5, 7, 11, 13, 17, 19, 23, 29, 31], dtype=np.int64)
+    """Find Goldbach partitions for individual even integers.
 
-    def _sieve_numpy(self, limit):
-        """Erzeugt Primzahlen bis limit mit NumPy (schnell)."""
+    The solver uses:
+    1. a scalar smart-check for low-latency hits,
+    2. a NumPy vectorized fallback for 64-bit-sized values,
+    3. a pure-Python fallback for arbitrary-size integers.
+
+    The search is bounded by `small_primes_limit`. If no partition is found with
+    p <= small_primes_limit, the method returns a not_found result. That does
+    not disprove the existence of a Goldbach partition.
+    """
+
+    # Deterministic for n < 2^64 when used as a Miller-Rabin basis set.
+    # See common deterministic Miller-Rabin bounds for 64-bit integers.
+    DETERMINISTIC_64BIT_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+
+    def __init__(
+        self,
+        small_primes_limit: int = 2_000_000,
+        smart_check_threshold: int = 100,
+        batch_size: int = 4096,
+        verbose: bool = False,
+    ) -> None:
+        if small_primes_limit < 10:
+            raise ValueError("small_primes_limit must be at least 10.")
+        if smart_check_threshold < 1:
+            raise ValueError("smart_check_threshold must be at least 1.")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1.")
+
+        self.small_primes_limit = int(small_primes_limit)
+        self.smart_check_threshold = int(smart_check_threshold)
+        self.batch_size = int(batch_size)
+        self.verbose = verbose
+
+        if self.verbose:
+            print(f"[Init] Computing sieve up to {self.small_primes_limit}...")
+
+        self.small_primes = self._sieve_numpy(self.small_primes_limit)
+
+        if self.verbose:
+            print(f"[Init] Prepared {len(self.small_primes)} primes.")
+
+        self.fast_filters = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31)
+        self.mod_filters = np.array(self.fast_filters, dtype=np.int64)
+
+    @staticmethod
+    def _sieve_numpy(limit: int) -> np.ndarray:
+        """Return all primes <= limit as a NumPy array."""
         sieve = np.ones(limit + 1, dtype=bool)
         sieve[:2] = False
         sieve[4::2] = False
+
         for i in range(3, int(math.isqrt(limit)) + 1, 2):
             if sieve[i]:
-                sieve[i*i::2*i] = False
+                sieve[i * i :: 2 * i] = False
+
         return np.nonzero(sieve)[0]
 
-    def is_prime_scalar(self, n) -> bool:
-        """
-        Deterministischer Miller-Rabin Test (Best Practice für n < 2^64).
-        Ersetzt die langsame Trial Division.
-        """
-        n = int(n) # Ensure native Python int for pow()
-        if n < 2: return False
-        if n in (2, 3): return True
-        if n % 2 == 0: return False
-        
-        # Zerlege n-1 = d * 2^r
+    @staticmethod
+    def _decompose_n_minus_one(n: int) -> tuple[int, int]:
+        """Return r, d such that n - 1 = d * 2^r with d odd."""
         d = n - 1
         r = 0
         while d % 2 == 0:
             d //= 2
             r += 1
-            
-        # Basen für deterministischen Test bis 2^64
-        for a in [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]:
-            if a >= n: break
-            x = pow(a, d, n)
-            if x == 1 or x == n - 1:
+        return r, d
+
+    def is_probable_prime(self, n: int, bases: tuple[int, ...] | None = None) -> bool:
+        """Miller-Rabin probable-prime test.
+
+        For n < 2^64 and the default basis set, this is deterministic for the
+        intended range. For larger n it should be treated as probabilistic.
+        """
+        n = int(n)
+
+        if n < 2:
+            return False
+        if n in (2, 3):
+            return True
+        if n % 2 == 0:
+            return False
+
+        small_prime_checks = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+        for p in small_prime_checks:
+            if n == p:
+                return True
+            if n % p == 0:
+                return False
+
+        selected_bases = bases or self.DETERMINISTIC_64BIT_BASES
+        r, d = self._decompose_n_minus_one(n)
+
+        for a in selected_bases:
+            if a >= n:
                 continue
+
+            x = pow(a, d, n)
+            if x in (1, n - 1):
+                continue
+
             for _ in range(r - 1):
                 x = pow(x, 2, n)
                 if x == n - 1:
                     break
             else:
                 return False
+
         return True
 
-    def solve(self, n):
-        """
-        Hauptfunktion: Nutzt Hybrid-Strategie mit Noise-Reduction.
-        1. Phase: Smart Scalar Check (filtert "offensichtliche" Nieten).
-        2. Phase: Vektorisierter Durchsatz (ab Prime 101).
-        """
-        if n <= 2 or n % 2 != 0:
-            raise ValueError("Goldbach erfordert eine gerade Zahl > 2.")
+    def prime_certainty_for(self, n: int) -> PrimeCertainty:
+        """Return the certainty class for the primality result used here."""
+        if n.bit_length() < 64:
+            return "proven_prime"
+        return "probable_prime"
 
-        # === HYBRID STRATEGIE ===
-        CHECK_THRESHOLD = 100
-        
+    def _is_composite_by_fast_filter(self, q: int) -> bool:
+        """Cheaply reject q if divisible by one of the configured small primes."""
+        for divisor in self.fast_filters:
+            if q == divisor:
+                return False
+            if q % divisor == 0:
+                return True
+        return False
+
+    def solve(self, n: int) -> GoldbachResult:
+        """Find a Goldbach partition p + q = n for one even integer n > 2."""
+        n = int(n)
+        if n <= 2 or n % 2 != 0:
+            raise ValueError("Goldbach search requires an even integer n > 2.")
+
         t0 = time.perf_counter()
         limit = n // 2
-        
-        # Noise-Filter: Wir prüfen gegen diese Faktoren, bevor wir MR aufrufen.
-        # Das eliminiert >80% der "sinnlosen" Miller-Rabin Calls und glättet das Rauschen.
-        fast_check_primes = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
-        
-        # 1. SMART SCALAR PHASE
-        for i in range(min(CHECK_THRESHOLD, len(self.small_primes))):
-            p = int(self.small_primes[i]) # Force Python int to avoid NumPy type coercion errors with huge n
-            if p > limit: break
-            
-            q = n - p
-            
-            # --- NOISE REDUCTION ---
-            # Kurzer Prozess: Ist q durch kleine Primzahlen teilbar?
-            # Wenn ja -> sofort verwerfen (spart ~6µs pro Candidate)
-            is_composite = False
-            for divisor in fast_check_primes:
-                if q % divisor == 0:
-                    # Vorsicht: Wenn q == divisor ist, ist es prim! (z.B. 3+3=6)
-                    # Aber bei riesigen n ist q riesig, also q > divisor.
-                    if q > divisor:
-                        is_composite = True
-                        break
-            
-            if is_composite:
-                continue # Nächster Kandidat
+        checked_candidates = 0
 
-            # Miller-Rabin Check (nur für vielversprechende Kandidaten)
-            if self.is_prime_scalar(q):
-                dt = (time.perf_counter() - t0) * 1000
-                return int(p), int(q), dt, "Python Smart-Check"
-
-        # 2. VECTORIZED FALLBACK
-        # Wenn wir noch leben, ist n ein "widerspenstiger" Fall.
-        
-        # SAFETY CHECK: NumPy 64-bit Limit
-        # Wenn n > 2^63 (ca 9*10^18), crasht NumPy oder overflowed.
-        # In diesem Fall: Weiteren Fallback auf reines Python nutzen.
-        if isinstance(n, int) and n.bit_length() > 63:
-            # Fallback Loop Scalar for Huge Integers
-            # OPT. SMOOTHING: Nutze erweiterte Filter (nicht nur 3,5), um "tote" Kandidaten
-            # billig zu verwerfen, bevor das teure Miller-Rabin für Huge Ints (pow) läuft.
-            fast_filters = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
-            for i in range(CHECK_THRESHOLD, len(self.small_primes)):
-                p = int(self.small_primes[i])
-                if p > limit: break
-                
-                q = n - p
-                
-                # Extended Filter (reduziert Check-Last auf ~15% statt ~53%)
-                # Dies "glättet" die Laufzeit, indem teure Nieten billig aussortiert werden.
-                is_composite_fast = False
-                for ff in fast_filters:
-                    if q % ff == 0:
-                        is_composite_fast = True
-                        break
-                if is_composite_fast:
-                    continue
-                
-                if self.is_prime_scalar(q):
-                    dt = (time.perf_counter() - t0) * 1000
-                    return p, int(q), dt, "Python Huge-Int Fallback"
-            return None, None, 0, "Not found (Huge Int exhaust)"
-
-        # Wir brauchen jetzt maximalen Durchsatz -> Vektorisierung.
-        return self._strategy_numpy_vector(n, start_idx=CHECK_THRESHOLD, start_time=t0)
-
-    def _strategy_python_linear(self, n):
-        """(Legacy) Rein iterative Methode."""
-        # ... code removed / not used in hybrid default ...
-        pass
-
-    def _strategy_numpy_vector(self, n, start_idx=0, start_time=None):
-        """Schnellste Methode für tiefere Suche (Bulk Processing)."""
-        strategy_name = "Vector Optimized Fallback"
-        t0 = start_time if start_time else time.perf_counter()
-        
-        batch_size = 4096
-        limit = n // 2
-        
-        idx = start_idx
-        total = len(self.small_primes)
-        
-        while idx < total:
-            # Batch holen
-            end = min(idx + batch_size, total)
-            p_batch = self.small_primes[idx:end]
-            
-            # Abbruchbedingung prüfen
-            if p_batch[0] > limit: 
+        # Phase 1: low-latency scalar search.
+        for i in range(min(self.smart_check_threshold, len(self.small_primes))):
+            p = int(self.small_primes[i])
+            if p > limit:
                 break
-            
-            # Vektorisierte Berechnung der Partner
+
+            q = n - p
+            checked_candidates += 1
+
+            if self._is_composite_by_fast_filter(q):
+                continue
+
+            if self.is_probable_prime(q):
+                return GoldbachResult(
+                    n=n,
+                    p=p,
+                    q=q,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000,
+                    method="python_smart_check",
+                    q_certainty=self.prime_certainty_for(q),
+                    searched_p_limit=p,
+                    checked_candidates=checked_candidates,
+                )
+
+        # Phase 2a: arbitrary-size integer fallback.
+        # NumPy int64 cannot represent values beyond 64-bit-like ranges safely.
+        if n.bit_length() > 63:
+            return self._strategy_python_huge_int(
+                n=n,
+                start_idx=self.smart_check_threshold,
+                start_time=t0,
+                initial_checked_candidates=checked_candidates,
+            )
+
+        # Phase 2b: NumPy vectorized fallback for deeper 64-bit searches.
+        return self._strategy_numpy_vector(
+            n=n,
+            start_idx=self.smart_check_threshold,
+            start_time=t0,
+            initial_checked_candidates=checked_candidates,
+        )
+
+    def _strategy_python_huge_int(
+        self,
+        n: int,
+        start_idx: int,
+        start_time: float,
+        initial_checked_candidates: int,
+    ) -> GoldbachResult:
+        """Pure-Python fallback for integers too large for NumPy int64."""
+        limit = n // 2
+        checked_candidates = initial_checked_candidates
+        last_p = int(self.small_primes[min(start_idx, len(self.small_primes) - 1)])
+
+        for i in range(start_idx, len(self.small_primes)):
+            p = int(self.small_primes[i])
+            last_p = p
+            if p > limit:
+                break
+
+            q = n - p
+            checked_candidates += 1
+
+            if self._is_composite_by_fast_filter(q):
+                continue
+
+            if self.is_probable_prime(q):
+                return GoldbachResult(
+                    n=n,
+                    p=p,
+                    q=q,
+                    elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                    method="python_huge_int_fallback",
+                    q_certainty=self.prime_certainty_for(q),
+                    searched_p_limit=p,
+                    checked_candidates=checked_candidates,
+                )
+
+        return GoldbachResult(
+            n=n,
+            p=None,
+            q=None,
+            elapsed_ms=(time.perf_counter() - start_time) * 1000,
+            method="not_found",
+            q_certainty="unknown",
+            searched_p_limit=last_p,
+            checked_candidates=checked_candidates,
+        )
+
+    def _strategy_numpy_vector(
+        self,
+        n: int,
+        start_idx: int,
+        start_time: float,
+        initial_checked_candidates: int,
+    ) -> GoldbachResult:
+        """Vectorized fallback for deeper searches within NumPy-safe range."""
+        limit = n // 2
+        idx = start_idx
+        checked_candidates = initial_checked_candidates
+        last_p = int(self.small_primes[min(idx, len(self.small_primes) - 1)])
+
+        while idx < len(self.small_primes):
+            end = min(idx + self.batch_size, len(self.small_primes))
+            p_batch = self.small_primes[idx:end]
+            if len(p_batch) == 0:
+                break
+
+            if int(p_batch[0]) > limit:
+                break
+
             q_batch = n - p_batch
-            
-            # --- DER KERN-TRICK ---
-            # Wir prüfen q % filter != 0 für alle Filter gleichzeitig.
-            # Shape q: (B, 1), filters: (1, F) -> Broadcast (B, F)
-            # Dies eliminiert ca 80-90% der Kandidaten extrem effizient
+            checked_candidates += len(p_batch)
+            last_p = int(p_batch[-1])
+
+            # q divisible by one of the filters is composite, except when q is
+            # exactly that small prime.
             remainders = q_batch[:, np.newaxis] % self.mod_filters
-            mask = np.all(remainders != 0, axis=1)
-            
-            candidates_indices = np.nonzero(mask)[0]
-            
-            for i in candidates_indices:
-                q_val = int(q_batch[i])
-                # Miller-Rabin statt Trial Division
-                if self.is_prime_scalar(q_val):
-                    dt = (time.perf_counter() - t0) * 1000
-                    p_val = int(p_batch[i])
-                    return p_val, q_val, dt, strategy_name
-            
-            idx += batch_size
+            equal_to_filter = q_batch[:, np.newaxis] == self.mod_filters
+            mask = np.all((remainders != 0) | equal_to_filter, axis=1)
 
-        return None, None, 0, strategy_name
+            candidate_indices = np.nonzero(mask)[0]
 
-# =============================================================================
-# DEMO RUN
-# =============================================================================
+            for candidate_idx in candidate_indices:
+                p = int(p_batch[candidate_idx])
+                q = int(q_batch[candidate_idx])
+
+                if p > limit:
+                    break
+
+                if self.is_probable_prime(q):
+                    return GoldbachResult(
+                        n=n,
+                        p=p,
+                        q=q,
+                        elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                        method="numpy_vectorized_fallback",
+                        q_certainty=self.prime_certainty_for(q),
+                        searched_p_limit=p,
+                        checked_candidates=checked_candidates,
+                    )
+
+            idx += self.batch_size
+
+        return GoldbachResult(
+            n=n,
+            p=None,
+            q=None,
+            elapsed_ms=(time.perf_counter() - start_time) * 1000,
+            method="not_found",
+            q_certainty="unknown",
+            searched_p_limit=last_p,
+            checked_candidates=checked_candidates,
+        )
+
+
 if __name__ == "__main__":
-    solver = GoldbachSolver()
-    
+    solver = GoldbachSolver(verbose=True)
+
     test_numbers = [
-        1000000,           # 10^6   (Unter Threshold)
-        100000000,         # 10^8   (Übergang)
-        10000000000,       # 10^10  (Über Threshold)
-        1000000000000,     # 10^12  (Billion)
-        10000000000000     # 10^13  (10 Billionen) - Der Stresstest
+        4,
+        6,
+        1_000_000,
+        100_000_000,
+        10_000_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
     ]
-    
-    print("\nStarting Unified Goldbach Check...")
-    print("-" * 80)
-    print(f"{'n':<18} {'p':<10} {'q':<18} {'Time (ms)':<10} {'Strategy Used'}")
-    print("-" * 80)
-    
-    for n in test_numbers:
-        p, q, dt, strat = solver.solve(n)
-        print(f"{n:<18} {p:<10} {q:<18} {dt:<10.4f} {strat}")
-        
-        # Validierung
-        if p + q != n:
-             print("ERROR: Summe falsch")
+
+    print("\nStarting Goldbach partition search...")
+    print("-" * 110)
+    print(
+        f"{'n':<18} {'p':<10} {'q':<22} {'ms':<10} "
+        f"{'method':<28} {'certainty':<15} {'checks':<8}"
+    )
+    print("-" * 110)
+
+    for value in test_numbers:
+        result = solver.solve(value)
+
+        if result.found:
+            assert result.p + result.q == value
+            print(
+                f"{value:<18} {result.p:<10} {result.q:<22} "
+                f"{result.elapsed_ms:<10.4f} {result.method:<28} "
+                f"{result.q_certainty:<15} {result.checked_candidates:<8}"
+            )
+        else:
+            print(
+                f"{value:<18} {'-':<10} {'-':<22} "
+                f"{result.elapsed_ms:<10.4f} {result.method:<28} "
+                f"{result.q_certainty:<15} {result.checked_candidates:<8}"
+            )
